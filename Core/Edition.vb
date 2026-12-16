@@ -41,7 +41,21 @@ Public Module EditionGate
         Get
             Return True
         End Get
-        End Property
+    End Property
+
+    ' 移行先の空き容量/FAT32点検と、260文字超・アクセス拒否・
+    ' ジャンクションでも継続する走査は無料版でも使える。
+    Public ReadOnly Property CanCheckDestinationCapacity As Boolean
+        Get
+            Return True
+        End Get
+    End Property
+
+    Public ReadOnly Property CanResilientScan As Boolean
+        Get
+            Return True
+        End Get
+    End Property
 
     ' --- 有料版のみ(無料版では案内表示だけ) ---
     Public ReadOnly Property CanMultiDestination As Boolean

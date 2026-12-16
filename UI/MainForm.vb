@@ -13,6 +13,7 @@ Public Class MainForm
     Private ReadOnly _sourceBox As New TextBox()
     Private ReadOnly _destBox As New TextBox()
     Private ReadOnly _maxDepth As New NumericUpDown()
+    Private ReadOnly _fileSystemBox As New ComboBox()
     Private ReadOnly _scanButton As New Button()
     Private ReadOnly _exportButton As New Button()
     Private ReadOnly _exportImpactButton As New Button()
@@ -53,7 +54,8 @@ Public Class MainForm
 
         Dim hint As New Label With {
             .Text = "移行先はまだ存在しなくてもかまいません(例: \\server\share\archive\2026 のような予定パスを入力)。" &
-                    "点検は読み取り専用で、ファイルは変更しません。基準: Windows 260文字 / Excel 218文字 / Synology 名前255バイト(UTF-8)。",
+                    "点検は読み取り専用で、ファイルは変更しません。基準: Windows 260文字 / Excel 218文字 / Synology 名前255バイト(UTF-8)。" &
+                    "移行先の空き容量とFAT32の4GB制限も点検します。走査は260文字超・アクセス拒否・ジャンクションでも継続します。",
             .AutoSize = True, .MaximumSize = New Size(900, 0)}
         top.Controls.Add(hint, 1, 2)
 
@@ -65,6 +67,13 @@ Public Class MainForm
         _maxDepth.Value = 10
         _maxDepth.Width = 60
         optionsPanel.Controls.Add(_maxDepth)
+        optionsPanel.Controls.Add(New Label With {.Text = "移行先の形式", .AutoSize = True,
+                                                  .Padding = New Padding(8, 5, 4, 0)})
+        _fileSystemBox.DropDownStyle = ComboBoxStyle.DropDownList
+        _fileSystemBox.Items.AddRange({"自動判定", "FAT32として点検", "FAT32制限なし"})
+        _fileSystemBox.SelectedIndex = 0
+        _fileSystemBox.Width = 150
+        optionsPanel.Controls.Add(_fileSystemBox)
         _scanButton.Text = "点検する"
         _scanButton.Width = 120
         AddHandler _scanButton.Click, AddressOf OnScan
@@ -105,8 +114,8 @@ Public Class MainForm
 
         Dim proNote As New Label With {
             .Dock = DockStyle.Bottom, .AutoSize = True, .Padding = New Padding(10, 4, 10, 8),
-            .Text = "有料版では、複数移行先の同時試算、短縮候補の一括適用(プレビュー・元に戻す付き)、" &
-                    "robocopyログ取り込み、定期再点検(履歴比較)が使えます。"}
+            .Text = "有料版では、複数移行先の同時試算、移行先プリセット判定、衝突グループと修正案、" &
+                    "短縮候補の一括適用(プレビュー・元に戻す付き)、差分再スキャン、robocopyログ取り込み、定期再点検(履歴比較)が使えます。"}
 
         Controls.Add(split)
         Controls.Add(_summaryLabel)
@@ -153,7 +162,9 @@ Public Class MainForm
         _scanButton.Enabled = False
         _summaryLabel.Text = "点検中..."
         Try
-            Dim options As New ScanOptions With {.MaxDepth = CInt(_maxDepth.Value)}
+            Dim options As New ScanOptions With {
+                .MaxDepth = CInt(_maxDepth.Value),
+                .DestinationFileSystemOverride = SelectedFileSystemOverride()}
             Dim result = Await Task.Run(Function() PathChecker.ScanFolder(source, dest, options))
             _lastResult = result
             ShowResult(result)
@@ -165,13 +176,23 @@ Public Class MainForm
         End Try
     End Sub
 
+    Private Function SelectedFileSystemOverride() As String
+        Select Case _fileSystemBox.SelectedIndex
+            Case 1 : Return "FAT32"
+            Case 2 : Return "NONE"
+            Case Else : Return ""
+        End Select
+    End Function
+
     Private Sub ShowResult(result As ScanResult)
         _summaryLabel.Text = result.SummaryText() &
             $" / Windows超過 {result.CountOf(IssueKind.WindowsPathTooLong)}件、" &
             $"Excel超過 {result.CountOf(IssueKind.ExcelPathTooLong)}件、" &
             $"Synology超過 {result.CountOf(IssueKind.SynologyNameTooLong)}件、" &
             $"予約名 {result.CountOf(IssueKind.ReservedName)}件、" &
-            $"衝突 {result.CountOf(IssueKind.NameCollision)}件"
+            $"衝突 {result.CountOf(IssueKind.NameCollision)}件、" &
+            $"FAT32超過 {result.CountOf(IssueKind.Fat32FileTooLarge)}件、" &
+            $"スキップ {result.SkippedEntries.Count}件"
         _issueGrid.Rows.Clear()
         For Each issue In result.Issues
             _issueGrid.Rows.Add(issue.KindLabel, issue.SeverityLabel, issue.RelativePath,

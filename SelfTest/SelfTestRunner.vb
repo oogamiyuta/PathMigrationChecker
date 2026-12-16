@@ -155,13 +155,134 @@ Public Module SelfTestRunner
         Check("実フォルダ点検: 全角半角の衝突を検出", scanned.CountOf(IssueKind.NameCollision) = 2)
         Check("点検は読み取り専用(件数が変わらない)", before = after)
         Check("移行先パスが組み立てられる",
-              scanned.Issues.TrueForAll(Function(i) i.DestinationPath.StartsWith("\\server\share\archive\")))
+              scanned.Issues.TrueForAll(Function(i) i.DestinationPath.StartsWith("\\server\share\archive\") OrElse
+                                                    i.DestinationPath = "\\server\share\archive"))
         Dim missing = PathChecker.ScanFolder(Path.Combine(work, "存在しない"), destRoot)
         Check("存在しない移行元はエラーとして報告", missing.ErrorMessages.Count = 1 AndAlso missing.Entries.Count = 0)
 
+        ' --- 移行先の空き容量とFAT32の4GB制限 ---
+        Dim bigFile As New ScanEntry With {.RelativePath = "big.bin", .SizeBytes = 4294967296L}
+        Dim fat32Edge As New ScanEntry With {.RelativePath = "edge.bin", .SizeBytes = 4294967295L}
+        Dim smallFile As New ScanEntry With {.RelativePath = "small.txt", .SizeBytes = 100}
+        Dim fat32Result = PathChecker.ScanEntries({bigFile, fat32Edge, smallFile}, destRoot,
+            New ScanOptions With {.DestinationFileSystemOverride = "FAT32",
+                                  .DestinationAvailableFreeOverride = 10000000000L})
+        Check("FAT32: 4GB超過だけを検出(4GB-1は可)",
+              fat32Result.CountOf(IssueKind.Fat32FileTooLarge) = 1 AndAlso
+              fat32Result.Issues.Find(Function(i) i.Kind = IssueKind.Fat32FileTooLarge).RelativePath = "big.bin")
+        Check("空き容量: 足りる場合は不足を出さない",
+              fat32Result.CountOf(IssueKind.DestinationFreeSpaceInsufficient) = 0 AndAlso
+              fat32Result.Capacity IsNot Nothing AndAlso fat32Result.Capacity.IsSufficient)
+        Check("空き容量: 必要容量はファイル合計",
+              fat32Result.Capacity.RequiredBytes = 4294967296L + 4294967295L + 100L,
+              fat32Result.Capacity.RequiredBytes.ToString())
+        Dim shortResult = PathChecker.ScanEntries({smallFile}, destRoot,
+            New ScanOptions With {.DestinationAvailableFreeOverride = 50L})
+        Check("空き容量: 不足を検出",
+              shortResult.CountOf(IssueKind.DestinationFreeSpaceInsufficient) = 1 AndAlso
+              shortResult.Capacity.ShortageBytes = 50L)
+        Dim unknownResult = PathChecker.ScanEntries({smallFile}, destRoot,
+            New ScanOptions With {.DestinationFileSystemOverride = "FAT32"})
+        Check("空き容量: 確認できない場合は注意",
+              unknownResult.CountOf(IssueKind.DestinationCapacityUnknown) = 1)
+        Dim noFat32 = PathChecker.ScanEntries({bigFile}, destRoot,
+            New ScanOptions With {.DestinationFileSystemOverride = "NONE",
+                                  .DestinationAvailableFreeOverride = 10000000000L})
+        Check("FAT32制限なし指定では4GB超過を出さない",
+              noFat32.CountOf(IssueKind.Fat32FileTooLarge) = 0)
+        Check("容量表示の整形", DestinationCapacity.FormatBytes(1536) = "1.50KB" AndAlso
+              DestinationCapacity.FormatBytes(4294967295L).StartsWith("4.00GB"))
+
+        ' --- アクセス拒否でも走査を継続(検証用listerで再現) ---
+        Dim deniedRoot = Path.GetFullPath(Path.Combine(work, "denied-root"))
+        Dim deniedErrors As New List(Of String)
+        Dim deniedSkips As New List(Of ScanSkip)
+        Dim lister As Func(Of String, String()) =
+            Function(current)
+                If current.EndsWith("locked") Then
+                    Throw New UnauthorizedAccessException("アクセスが拒否されました(検証用)")
+                End If
+                If current = deniedRoot Then
+                    Return {Path.Combine(deniedRoot, "locked") & "\",
+                            Path.Combine(deniedRoot, "open") & "\",
+                            Path.Combine(deniedRoot, "top.txt")}
+                End If
+                If current.EndsWith("open") Then
+                    Return {Path.Combine(deniedRoot, "open", "inner.txt")}
+                End If
+                Return Array.Empty(Of String)()
+            End Function
+        Dim deniedEntries = PathChecker.EnumerateEntries(deniedRoot, deniedErrors, deniedSkips, lister)
+        Check("アクセス拒否: 他のフォルダの走査を継続",
+              deniedEntries.Exists(Function(e) e.RelativePath = "open\inner.txt") AndAlso
+              deniedEntries.Exists(Function(e) e.RelativePath = "top.txt"))
+        Check("アクセス拒否: スキップとして記録",
+              deniedSkips.Exists(Function(s) s.Kind = ScanSkipKind.AccessDenied AndAlso
+                                             s.RelativePath = "locked"))
+
+        ' --- 260文字超の実パスでも走査を継続(一時フォルダ内) ---
+        Dim deepRoot = Path.Combine(work, "deep")
+        Dim deepPath = deepRoot
+        For i = 1 To 14
+            deepPath = Path.Combine(deepPath, New String("d"c, 20))
+        Next
+        Directory.CreateDirectory(PathChecker.ToLongPath(deepPath))
+        File.WriteAllText(PathChecker.ToLongPath(Path.Combine(deepPath, "leaf.txt")), "leaf")
+        Dim deepSkips As New List(Of ScanSkip)
+        Dim deepEntries = PathChecker.EnumerateEntries(deepRoot, Nothing, deepSkips, Nothing)
+        Check("260文字超: 深いファイルまで列挙できる",
+              deepEntries.Exists(Function(e) e.RelativePath.EndsWith("leaf.txt")),
+              "件数=" & deepEntries.Count.ToString())
+        Check("260文字超: サイズも取得できる",
+              deepEntries.Find(Function(e) e.RelativePath.EndsWith("leaf.txt")).SizeBytes = 4)
+        Directory.Delete(PathChecker.ToLongPath(deepRoot), True)
+
+        ' --- ジャンクションは辿らず、走査を継続する ---
+        Dim junctionSource = Path.Combine(work, "junction-source")
+        Dim junctionTarget = Path.Combine(work, "junction-target")
+        Directory.CreateDirectory(junctionSource)
+        Directory.CreateDirectory(junctionTarget)
+        File.WriteAllText(Path.Combine(junctionTarget, "target-only.txt"), "t")
+        File.WriteAllText(Path.Combine(junctionSource, "normal.txt"), "n")
+        Dim junctionPath = Path.Combine(junctionSource, "link")
+        Dim junctionMade = False
+        Try
+            Dim psi As New System.Diagnostics.ProcessStartInfo("cmd.exe",
+                "/c mklink /J """ & junctionPath & """ """ & junctionTarget & """") With {
+                .UseShellExecute = False, .CreateNoWindow = True,
+                .RedirectStandardOutput = True, .RedirectStandardError = True}
+            Using proc = System.Diagnostics.Process.Start(psi)
+                proc.WaitForExit(10000)
+                junctionMade = proc.ExitCode = 0 AndAlso Directory.Exists(junctionPath)
+            End Using
+        Catch
+            junctionMade = False
+        End Try
+        If junctionMade Then
+            Dim junctionSkips As New List(Of ScanSkip)
+            Dim junctionEntries = PathChecker.EnumerateEntries(junctionSource, Nothing, junctionSkips, Nothing)
+            Check("ジャンクション: 中は辿らない",
+                  Not junctionEntries.Exists(Function(e) e.RelativePath.Contains("target-only")))
+            Check("ジャンクション: スキップとして記録し他は継続",
+                  junctionSkips.Exists(Function(s) s.Kind = ScanSkipKind.ReparsePoint) AndAlso
+                  junctionEntries.Exists(Function(e) e.RelativePath = "normal.txt"))
+            Directory.Delete(junctionPath, False)
+        Else
+            Check("ジャンクション: この環境では作成できないため検証を省略", True)
+        End If
+
+        ' --- 実フォルダのサイズ合計と容量要約 ---
+        Dim capacityScan = PathChecker.ScanFolder(source, destRoot,
+            New ScanOptions With {.DestinationAvailableFreeOverride = 1000000L})
+        Check("実フォルダ: 必要容量が取得できる",
+              capacityScan.Capacity IsNot Nothing AndAlso capacityScan.Capacity.RequiredBytes > 0)
+        Check("実フォルダ: 容量要約が概要に入る",
+              capacityScan.SummaryText().Contains("空き容量"))
+
         ' --- 版の出し分け ---
         Check("版: " & EditionGate.DisplayName,
-              EditionGate.CanScanSingle AndAlso EditionGate.CanExportCsv)
+              EditionGate.CanScanSingle AndAlso EditionGate.CanExportCsv AndAlso
+              EditionGate.CanCheckDestinationCapacity AndAlso EditionGate.CanResilientScan)
         If EditionGate.IsPro Then
             Check("有料版: 全機能が有効", EditionGate.CanMultiDestination AndAlso
                   EditionGate.CanApplyShortening AndAlso EditionGate.CanImportRobocopyLog AndAlso
