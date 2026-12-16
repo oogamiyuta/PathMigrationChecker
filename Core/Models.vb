@@ -12,6 +12,9 @@ Public Enum IssueKind
     InvalidCharacter = 5     ' Windowsで使えない文字
     NameCollision = 6        ' 正規化・全角半角・大文字小文字で衝突
     TooDeep = 7              ' 深すぎる階層
+    DestinationFreeSpaceInsufficient = 8  ' 移行先の空き容量不足
+    Fat32FileTooLarge = 9    ' FAT32の1ファイル4GB制限超過
+    DestinationCapacityUnknown = 10  ' 移行先の空き容量を確認できない
 End Enum
 
 Public Enum IssueSeverity
@@ -24,11 +27,102 @@ Public Class ScanOptions
     Public Property ExcelLimit As Integer = 218
     Public Property SynologyNameByteLimit As Integer = 255
     Public Property MaxDepth As Integer = 10
+    ' 移行先の空き容量とFAT32の4GB制限も併せて点検する。
+    Public Property CheckDestinationCapacity As Boolean = True
+    ' 移行先ファイルシステムの指定。""=実在すれば自動判定、"FAT32"=FAT32として点検、
+    ' "NONE"=FAT32制限を点検しない(未作成の予定パスでも指定できる)。
+    Public Property DestinationFileSystemOverride As String = ""
+    ' 空き容量の手動指定/検証用。設定すると実ドライブの空き容量より優先する。
+    Public Property DestinationAvailableFreeOverride As Nullable(Of Long)
+    ' FAT32の1ファイル上限(4GB-1バイト)。
+    Public Property Fat32SingleFileLimit As Long = 4294967295L
+End Class
+
+''' <summary>走査で辿れなかった/辿らなかった項目(走査自体は継続する)。</summary>
+Public Enum ScanSkipKind
+    AccessDenied = 0
+    ReparsePoint = 1
+    ReadError = 2
+End Enum
+
+Public Class ScanSkip
+    Public Property RelativePath As String = ""
+    Public Property Kind As ScanSkipKind
+    Public Property Detail As String = ""
+
+    Public ReadOnly Property KindLabel As String
+        Get
+            Select Case Kind
+                Case ScanSkipKind.AccessDenied : Return "アクセス拒否のためスキップ"
+                Case ScanSkipKind.ReparsePoint : Return "ジャンクション/シンボリックリンクのため辿らない"
+                Case Else : Return "読み取りエラーのためスキップ"
+            End Select
+        End Get
+    End Property
+End Class
+
+''' <summary>移行先の空き容量の点検結果。</summary>
+Public Class DestinationCapacity
+    Public Property DestinationRoot As String = ""
+    Public Property FileSystem As String = ""       ' 判定したファイルシステム(不明なら"")
+    Public Property IsFat32 As Boolean
+    Public Property AvailableFreeBytes As Nullable(Of Long)
+    Public Property TotalBytes As Nullable(Of Long)
+    Public Property RequiredBytes As Long            ' 移行対象ファイルの合計(サイズ取得分)
+    Public Property UnknownSizeCount As Integer      ' サイズを取得できなかったファイル数
+
+    Public ReadOnly Property IsKnown As Boolean
+        Get
+            Return AvailableFreeBytes.HasValue
+        End Get
+    End Property
+
+    Public ReadOnly Property ShortageBytes As Long
+        Get
+            If Not AvailableFreeBytes.HasValue Then Return 0
+            Return Math.Max(0L, RequiredBytes - AvailableFreeBytes.Value)
+        End Get
+    End Property
+
+    Public ReadOnly Property IsSufficient As Boolean
+        Get
+            Return IsKnown AndAlso ShortageBytes = 0
+        End Get
+    End Property
+
+    Public Function SummaryText() As String
+        Dim fsText = If(FileSystem <> "", " (" & FileSystem & ")", "")
+        If Not IsKnown Then
+            Return $"移行先の空き容量は確認できませんでした{fsText}。必要容量は約{FormatBytes(RequiredBytes)}です。"
+        End If
+        If IsSufficient Then
+            Return $"移行先の空き容量 {FormatBytes(AvailableFreeBytes.Value)}{fsText}、" &
+                   $"必要容量 約{FormatBytes(RequiredBytes)}で足ります。"
+        End If
+        Return $"移行先の空き容量 {FormatBytes(AvailableFreeBytes.Value)}{fsText}に対し" &
+               $"必要容量 約{FormatBytes(RequiredBytes)}で、約{FormatBytes(ShortageBytes)}不足します。"
+    End Function
+
+    Public Shared Function FormatBytes(bytes As Long) As String
+        Dim units = {"B", "KB", "MB", "GB", "TB", "PB"}
+        Dim value = CDbl(Math.Abs(bytes))
+        Dim unit = 0
+        While value >= 1024 AndAlso unit < units.Length - 1
+            value /= 1024
+            unit += 1
+        End While
+        Dim text = If(unit = 0, value.ToString("0"), value.ToString("0.00"))
+        Return If(bytes < 0, "-", "") & text & units(unit)
+    End Function
 End Class
 
 Public Class ScanEntry
     Public Property RelativePath As String = ""
     Public Property IsDirectory As Boolean
+    ' ファイルサイズ(バイト)。フォルダや取得できない場合は-1。
+    Public Property SizeBytes As Long = -1
+    ' ジャンクション/シンボリックリンク等の再解析ポイントかどうか。
+    Public Property IsReparsePoint As Boolean
 
     Public ReadOnly Property Name As String
         Get
@@ -81,6 +175,9 @@ Public Class PathIssue
                 Case IssueKind.InvalidCharacter : Return "使用できない文字"
                 Case IssueKind.NameCollision : Return "名前の衝突"
                 Case IssueKind.TooDeep : Return "階層が深すぎる"
+                Case IssueKind.DestinationFreeSpaceInsufficient : Return "移行先の空き容量不足"
+                Case IssueKind.Fat32FileTooLarge : Return "FAT32の4GB制限超過"
+                Case IssueKind.DestinationCapacityUnknown : Return "移行先の空き容量を確認できない"
                 Case Else : Return Kind.ToString()
             End Select
         End Get
@@ -126,6 +223,20 @@ Public Class ScanResult
     Public Property Issues As New List(Of PathIssue)
     Public Property FolderImpacts As New List(Of FolderImpact)
     Public Property ErrorMessages As New List(Of String)
+    ' アクセス拒否・ジャンクション等で辿らなかった項目(走査は継続した)。
+    Public Property SkippedEntries As New List(Of ScanSkip)
+    ' 移行先の空き容量の点検結果(未点検ならNothing)。
+    Public Property Capacity As DestinationCapacity
+
+    Public ReadOnly Property TotalFileBytes As Long
+        Get
+            Dim total As Long = 0
+            For Each e In Entries
+                If Not e.IsDirectory AndAlso e.SizeBytes > 0 Then total += e.SizeBytes
+            Next
+            Return total
+        End Get
+    End Property
 
     Public Function CountOf(kind As IssueKind) As Integer
         Dim n = 0
@@ -155,6 +266,8 @@ Public Class ScanResult
         Return $"対象 {Entries.Count}件(ファイル {Entries.FindAll(Function(e) Not e.IsDirectory).Count}件 / " &
                $"フォルダ {Entries.FindAll(Function(e) e.IsDirectory).Count}件)、" &
                $"問題 {Issues.Count}件(エラー {ErrorCount}件 / 注意 {WarningCount}件)" &
-               If(ErrorMessages.Count > 0, $"、読み取りエラー {ErrorMessages.Count}件", "")
+               If(ErrorMessages.Count > 0, $"、読み取りエラー {ErrorMessages.Count}件", "") &
+               If(SkippedEntries.Count > 0, $"、スキップ {SkippedEntries.Count}件", "") &
+               If(Capacity IsNot Nothing, "。" & Capacity.SummaryText(), "")
     End Function
 End Class
